@@ -224,6 +224,12 @@ textarea.input { min-height: 5.143rem; resize: vertical; font-family: var(--mono
 ::-webkit-scrollbar-thumb { background: var(--border-2); border-radius: 0.429rem; }
 ::-webkit-scrollbar-track { background: transparent; }
 .console .body div { padding: 1px 0; }
+/* per-case log tabs (run detail) */
+.case-tabs { display: flex; gap: 0.4rem; flex-wrap: wrap; padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--border); background: var(--bg-2); }
+.case-tab { border: 1px solid var(--border-2); background: var(--panel-2); color: var(--text-2); border-radius: 999px; padding: 0.2rem 0.7rem; font-size: 0.8rem; cursor: pointer; max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.case-tab:hover { border-color: var(--accent); color: var(--text); }
+.case-tab.on { background: linear-gradient(135deg, var(--accent), #6d28d9); color: #fff; border-color: transparent; }
+.case-item.sel { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .console .body .t-err { color: #f87171; }
 .console .body .t-warn { color: #fbbf24; }
 .console .body .t-ok { color: #34d399; }

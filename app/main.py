@@ -1,6 +1,7 @@
 """LLMTest console – FastAPI application."""
 import json
 import os
+import threading
 import time
 from typing import Any
 
@@ -21,10 +22,19 @@ async def lifespan(_app):
     db.init()
     # runs that were in flight when the process last exited cannot be resumed
     with db.conn() as c:
-        c.execute("UPDATE runs SET status='failed', finished_at=? WHERE status IN ('running','queued')",
-                  (time.strftime("%Y-%m-%d %H:%M:%S"),))
+        c.execute("UPDATE runs SET status='failed', finished_at=?, error=? WHERE status IN ('running','queued')",
+                  (time.strftime("%Y-%m-%d %H:%M:%S"), "控制器重启，运行中断"))
         c.execute("UPDATE run_cases SET status='skipped' WHERE status IN ('pending','running')")
         c.commit()
+    # best-effort, off the startup path: kill evalscope processes the previous
+    # process left on registered machines (they would keep load-testing alone)
+    def _sweep_orphans():
+        for m in db.list_entities("machine"):
+            if m.get("kind") == "local" or not m.get("host"):
+                continue
+            ok, msg = runner.clean_machine(m)
+            print(f"[llmtest] startup orphan sweep {m['name']}: ok={ok} {msg}", flush=True)
+    threading.Thread(target=_sweep_orphans, daemon=True).start()
     yield
 
 
@@ -184,6 +194,16 @@ def check_machine(mid: int):
     return info
 
 
+@app.post("/api/machines/{mid}/clean-orphans")
+def clean_machine_orphans(mid: int):
+    """Kill leftover test processes (previous controller's setsid steps) on a machine."""
+    m = db.get_entity("machine", mid)
+    if not m:
+        raise HTTPException(404)
+    ok, msg = runner.clean_machine(m)
+    return {"ok": ok, "message": msg}
+
+
 @app.post("/api/services/{sid}/check")
 def check_service(sid: int, machine_id: int = 0):
     s = db.get_entity("service", sid)
@@ -254,6 +274,54 @@ def preview_case(body: dict):
 
 @app.post("/api/projects/{pid}/run")
 def run_project(pid: int):
+    existing = db.q("SELECT id FROM runs WHERE project_id=? AND status IN ('queued','running') ORDER BY id DESC LIMIT 1", (pid,))
+    if existing:
+        raise HTTPException(409, f"该工程已有进行中的 run #{existing[0]['id']}，请先取消或等待完成")
+    try:
+        rid = runner.start_project_run(pid)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return db.get_run(rid)
+
+
+@app.post("/api/cases/{cid}/run")
+def run_case_direct(cid: int, body: dict = None):
+    """Run one case right away: creates (or reuses) a temp project bound to the
+    given service + machine, then starts it. Saves an API client the manual
+    project step for ad-hoc runs."""
+    body = body or {}
+    case = db.get_entity("case", cid)
+    if not case:
+        raise HTTPException(404, "用例不存在")
+    try:
+        sid, mid = int(body["service_id"]), int(body["machine_id"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(400, "需要 service_id 与 machine_id")
+    if not db.get_entity("service", sid):
+        raise HTTPException(404, "被测服务不存在")
+    if not db.get_entity("machine", mid):
+        raise HTTPException(404, "测试机器不存在")
+    pid = None
+    for p in db.list_entities("project"):
+        try:
+            ids = json.loads(p.get("case_ids") or "[]")
+        except Exception:  # noqa: BLE001
+            ids = []
+        if (p.get("service_id") == sid and p.get("machine_id") == mid
+                and ids == [cid] and str(p.get("name") or "").startswith("tmp-")):
+            pid = p["id"]
+            break
+    if pid is None:
+        base_name = str(body.get("name") or f"tmp-{case['name']}").strip()
+        if not base_name.startswith("tmp-"):
+            base_name = "tmp-" + base_name
+        payload = {"name": base_name, "service_id": sid, "machine_id": mid, "case_ids": [cid],
+                   "description": "临时工程（按用例直接运行时自动创建，可复用）"}
+        try:
+            pid = db.create_entity("project", payload)
+        except Exception:  # noqa: BLE001 - UNIQUE(name) clash with a non-tmp project
+            payload["name"] = f"{base_name}-{int(time.time())}"
+            pid = db.create_entity("project", payload)
     try:
         rid = runner.start_project_run(pid)
     except ValueError as e:
@@ -262,8 +330,8 @@ def run_project(pid: int):
 
 
 @app.get("/api/runs")
-def list_runs(limit: int = 100):
-    return db.list_runs(limit)
+def list_runs(limit: int = 100, with_metrics: bool = False):
+    return db.list_runs(limit, with_metrics=with_metrics)
 
 
 @app.get("/api/runs/{rid}")
@@ -291,6 +359,8 @@ def run_log(rid: int, offset: int = 0, limit: int = 2000):
 
 @app.post("/api/runs/{rid}/cancel")
 def cancel_run(rid: int):
+    if not db.get_run(rid):
+        raise HTTPException(404)
     ok = runner.cancel(rid)
     return {"ok": ok}
 
@@ -316,17 +386,20 @@ def run_events(rid: int, frm: int = 0):
             else:
                 chunk = run_log(rid, cursor)
                 lines, total = chunk["lines"], chunk["total"]
-            for i, ln in enumerate(lines):
-                yield sse("log", {"i": cursor + i, "t": ln})
+            if lines:
+                # one SSE frame for the whole batch: replaying a 5k-line log used to mean 5k events
+                yield sse("log", {"i": cursor, "lines": lines})
             cursor += len(lines)
             cur = db.get_run(rid)
             snap = {"status": cur["status"], "done": cur["done_cases"], "passed": cur["passed_cases"],
                     "total": cur["total_cases"], "cursor": cursor, "line_total": total,
+                    "finished_at": cur.get("finished_at"),
                     "cases": [{"idx": c["idx"], "name": c["case_name"], "status": c["status"],
                                "duration_s": c["duration_s"], "error": c.get("error")} for c in cur["cases"]]}
-            if snap != last_status:
+            sig = {k: v for k, v in snap.items() if k != "cursor"}
+            if sig != last_status:
                 yield sse("status", snap)
-                last_status = snap
+                last_status = sig
             finished = (st.finished if st else cur["status"] in FINAL)
             if finished and cursor >= total:
                 yield sse("result", db.get_run(rid))
@@ -381,10 +454,10 @@ def run_report(rid: int):
         _pd = (_m0.get("deploy_mode") or "pd") == "pd"
         _oc = ("单D卡输出(÷%s)" % _m0.get("output_per_card_div")) if _pd else ("单卡输出(÷%s)" % _m0.get("output_per_card_div"))
         _tc = "单卡总吞吐(÷%s)" % (_m0.get("cards") or "?")
-        html.append("<h2>性能结果</h2><table><tr><th>用例</th><th>并发</th><th>成功率</th><th>avg TTFT</th>"
+        html.append("<h2>性能结果</h2><table><tr><th>用例</th><th>并发</th><th>数据条数</th><th>成功率</th><th>RPS</th><th>avg TTFT</th>"
                     "<th>P50 TTFT</th><th>P90 TTFT</th><th>P95 TTFT</th><th>P99 TTFT</th><th>avg TPOT</th>"
-                    "<th>P50 TPOT</th><th>P90 TPOT</th><th>P99 TPOT</th><th>输出吞吐</th>"
-                    f"<th>总吞吐</th><th>{_oc}</th><th>{_tc}</th><th>SLA</th></tr>")
+                    "<th>P50 TPOT</th><th>P90 TPOT</th><th>P99 TPOT</th><th>avg E2E</th><th>输入tok</th><th>输出tok</th><th>输出吞吐</th>"
+                    f"<th>总吞吐</th><th>{_oc}</th><th>{_tc}</th><th>KV命中</th><th>SLA</th></tr>")
         LM = {"avg": "avg", "p50": "P50", "p90": "P90", "p95": "P95", "p99": "P99"}
         for name, m in rows:
             sla = m.get("sla") or {}
@@ -400,22 +473,37 @@ def run_report(rid: int):
                 verdict += "<br><small>仅成功率</small>"
             f = lambda v, u="": "—" if v is None else (f"{v:.1f}{u}" if isinstance(v, float) else f"{v}{u}")  # noqa: E731
             html.append("<tr>" + "".join(f"<td>{x}</td>" for x in [
-                name, f(m.get("concurrency")), f(m.get("success_rate"), "%"), f(m.get("ttft_avg_ms"), "ms"),
+                name, f(m.get("concurrency")), f(m.get("total")), f(m.get("success_rate"), "%"), f(m.get("req_tput")),
+                f(m.get("ttft_avg_ms"), "ms"),
                 f(m.get("ttft_p50_ms"), "ms"), f(m.get("ttft_p90_ms"), "ms"), f(m.get("ttft_p95_ms"), "ms"), f(m.get("ttft_p99_ms"), "ms"),
                 f(m.get("tpot_avg_ms"), "ms"), f(m.get("tpot_p50_ms"), "ms"),
-                f(m.get("tpot_p90_ms"), "ms"), f(m.get("tpot_p99_ms"), "ms"), f(m.get("output_tput")), f(m.get("total_tput")),
-                f(m.get("output_tput_per_card")), f(m.get("total_tput_per_card")), verdict]) + "</tr>")
+                f(m.get("tpot_p90_ms"), "ms"), f(m.get("tpot_p99_ms"), "ms"), f(m.get("latency_avg_s"), "s"),
+                f(m.get("input_tokens_avg")), f(m.get("output_tokens_avg")),
+                f(m.get("output_tput")), f(m.get("total_tput")),
+                f(m.get("output_tput_per_card")), f(m.get("total_tput_per_card")),
+                f(m.get("kv_hit_rate"), "%"), verdict]) + "</tr>")
         html.append("</table>")
     acc = [c for c in run["cases"] if (c.get("metrics") or {}).get("kind") == "accuracy"]
     if acc:
-        html.append("<h2>精度结果</h2><table><tr><th>用例</th><th>数据集</th><th>得分</th></tr>")
+        html.append("<h2>精度结果</h2><table><tr><th>用例</th><th>数据集</th><th>得分</th><th>备注</th></tr>")
         for c in acc:
-            rounds = (c["metrics"] or {}).get("rounds") or 1
-            for r in c["metrics"].get("results", []):
+            m = c["metrics"] or {}
+            base_notes = []
+            if c.get("status") in ("failed", "cancelled"):
+                base_notes.append(f"用例未完成({c.get('status')})，以下为部分数据")
+            if m.get("partial"):
+                base_notes.append("部分轮次未完成")
+            base_notes += m.get("warnings") or []
+            rounds = m.get("rounds") or 1
+            for r in m.get("results", []):
+                notes = list(base_notes)
                 cell = r.get("score")
                 if rounds > 1 and r.get("std") is not None:
                     cell = f"{r.get('score')} ± {r.get('std')} <small>(各轮 {', '.join(str(s) for s in r.get('scores', []))})</small>"
-                html.append(f"<tr><td>{c['case_name']}</td><td>{r.get('dataset')}</td><td>{cell}</td></tr>")
+                if r.get("incomplete_rounds"):
+                    notes.append(f"{r.get('dataset')} 缺部分轮次")
+                html.append(f"<tr><td>{c['case_name']}</td><td>{r.get('dataset')}</td><td>{cell}</td>"
+                            f"<td><small>{'<br>'.join(notes)}</small></td></tr>")
         html.append("</table>")
     html.append("</body></html>")
     return JSONResponse({"html": "\n".join(html)})

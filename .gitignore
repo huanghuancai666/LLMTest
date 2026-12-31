@@ -1,5 +1,7 @@
+# runtime data: SQLite DB holds service api_key / machine passwords in plain text
+data/
+# local logs / scratch
+server.log
+*.log
 __pycache__/
 *.pyc
-data/
-server.log
-.api_key

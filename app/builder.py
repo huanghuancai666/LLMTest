@@ -153,10 +153,18 @@ def _b(v, default=False):
 def norm_perf(params):
     parallels = sorted(set(max(1, p) for p in (_int_list(params.get("parallels")) or [_i(params.get("parallel"), 4)])))
     numbers = _int_list(params.get("numbers"))
+    _warn = []
     if len(numbers) != len(parallels):
+        if numbers:
+            _warn.append(f"numbers 长度({len(numbers)})与并发档({len(parallels)})不一致，已重置为并发×4")
         numbers = [p * 4 for p in parallels]
     warmups = _int_list(params.get("warmups"))
-    warmups = [max(w, p) for w, p in zip(warmups, parallels)] if len(warmups) == len(parallels) else list(parallels)
+    if len(warmups) == len(parallels):
+        warmups = [max(w, p) for w, p in zip(warmups, parallels)]
+    else:
+        if warmups:
+            _warn.append(f"warmups 长度({len(warmups)})与并发档({len(parallels)})不一致，已重置为各档并发数")
+        warmups = list(parallels)
 
     input_mode = (params.get("input_mode") or "chars").strip()
     chars_per_token = _f(params.get("chars_per_token"), 2.7) or 2.7
@@ -174,6 +182,7 @@ def norm_perf(params):
         "parallels": parallels,
         "numbers": numbers,
         "warmups": warmups,
+        "param_warnings": _warn,
         "peak_mode": (params.get("peak_mode") or "stop_on_fail").strip(),
         "peak_enabled": peak_enabled,
         "max_tokens": _i(params.get("max_tokens"), 256),
@@ -189,6 +198,7 @@ def norm_perf(params):
         "tokenizer_path": (params.get("tokenizer_path") or "").strip(),
         "prefix_len": _i(params.get("prefix_len"), 0),
         "prompt_len": _i(params.get("prompt_len"), 1024),
+        "prompt_len_max": _i(params.get("prompt_len_max"), 0),
         "prefix_enabled": prefix_enabled,
         "prefix_ratio": prefix_ratio,
         "prefix_count": prefix_count,
@@ -215,7 +225,7 @@ def extra_args(d):
 
 
 def perf_argv(d, model, url, dataset_path, outputs_dir, parallel=None, number=None,
-              warmup=None, max_tokens=None, api_key_expr='$(cat .api_key)'):
+              warmup=None, max_tokens=None, api_key_expr='$(cat .api_key)', seed=None):
     parallel = d["parallels"][0] if parallel is None else parallel
     number = parallel * 4 if number is None else number
     warmup = parallel if warmup is None else warmup
@@ -230,13 +240,17 @@ def perf_argv(d, model, url, dataset_path, outputs_dir, parallel=None, number=No
         "--apply-chat-template",
     ]
     if d["dataset"] == "random":
+        # random samples a fresh length per request from [min,max); to pin a
+        # FIXED input length set prompt_len_max == prompt_len (else keep the
+        # legacy prompt_len+2048 headroom for variable-length tests).
+        _pmax = d.get("prompt_len_max") or (d["prefix_len"] + d["prompt_len"] + 2048)
         argv += [
             "--dataset", "random",
             "--tokenizer-path", d["tokenizer_path"] or "{TOKENIZER}",
             "--prefix-length", str(d["prefix_len"]),
             "--prefix-count", str(d["prefix_count"]),
             "--min-prompt-length", str(max(16, d["prompt_len"])),
-            "--max-prompt-length", str(d["prefix_len"] + d["prompt_len"] + 2048),
+            "--max-prompt-length", str(_pmax),
         ]
     else:
         argv += [
@@ -245,7 +259,7 @@ def perf_argv(d, model, url, dataset_path, outputs_dir, parallel=None, number=No
             "--min-prompt-length", "0",
             "--max-prompt-length", str(max(2_000_000, d["input_chars"] * 4)),
         ]
-    argv += ["--seed", str(d["seed"]), "--max-tokens", str(max_tokens), "--parallel", str(parallel)]
+    argv += ["--seed", str(d["seed"] if seed is None else seed), "--max-tokens", str(max_tokens), "--parallel", str(parallel)]
     if warmup and warmup > 0:
         argv += ["--warmup-num", str(warmup)]
     argv += [
@@ -257,8 +271,13 @@ def perf_argv(d, model, url, dataset_path, outputs_dir, parallel=None, number=No
     return argv
 
 
-def case_steps(d, model, url, rundir):
-    """Ordered steps for a perf case: optional prefix warm-up, then one step per level."""
+def case_steps(d, model, url, rundir, seed_base=0):
+    """Ordered steps for a perf case: optional prefix warm-up, then one step per level.
+
+    For the `random` dataset each level gets a DISTINCT seed (seed + seed_base +
+    level index): a fixed seed regenerates identical prompts, so the server's
+    prefix cache would serve a later level / a later run from cache and inflate
+    the hit rate and throughput (invalidating a "cache hit = 0" target)."""
     steps = []
     if d["dataset"] == "custom" and d["prefix_enabled"] and d["prefix_warmup"]:
         w_par = d["prefix_count"] * 16
@@ -280,8 +299,9 @@ def case_steps(d, model, url, rundir):
             "dataset_path": ds,
             "outputs_dir": f"{rundir}/out_p%d" % p,
             "argv": perf_argv(d, model, url, ds, f"{rundir}/out_p%d" % p,
-                              parallel=p, number=d["numbers"][i], warmup=d["warmups"][i]),
-            "parallel": p, "number": d["numbers"][i],
+                              parallel=p, number=d["numbers"][i], warmup=d["warmups"][i],
+                              seed=((d["seed"] + seed_base + i) if d.get("dataset") == "random" else None)),
+            "parallel": p, "number": d["numbers"][i], "warmup": d["warmups"][i],
         })
     return steps
 
@@ -334,13 +354,17 @@ def promote(d, levels, warmup_metrics=None, stopped=None):
     """Aggregate per-level metrics into one case-level result object."""
     passing = [lv for lv in levels if (lv.get("metrics") or {}).get("sla", {}).get("pass")
                and (lv.get("metrics") or {}).get("success_rate", 0) >= 99.99]
-    peak = passing[-1] if passing else (levels[-1] if levels else None)
+    valid = [lv for lv in levels if lv.get("metrics")]
+    # With no qualified level, report the last level that produced metrics —
+    # never the failing/errored tail — and flag it so callers don't read it as a pass.
+    peak = passing[-1] if passing else (valid[-1] if valid else None)
     out = {
         "kind": "perf",
         "levels": levels,
         "warmup": warmup_metrics,
         "peak_parallel": peak["parallel"] if peak else None,
         "peak_pass": bool(passing),
+        "peak_level_status": "pass" if passing else ("measured_unqualified" if valid else "none"),
         "stopped_reason": stopped,
         "target_input_tokens": d.get("input_tokens") or None,
         "input_chars": d.get("input_chars"),
@@ -426,6 +450,7 @@ def norm_accuracy(params):
         "judge": (params.get("judge") or "").strip(),
         "dataset_args": json.dumps(dargs, ensure_ascii=False) if dargs else "",
         "ignore_errors": bool(params.get("ignore_errors", True)),
+        "judge_concurrency": _i(params.get("judge_concurrency"), 0),
     }
 
 
@@ -453,24 +478,30 @@ def accuracy_argv(a, model, url, work_dir, api_key_expr='$(cat .api_key)'):
     return argv
 
 
-def render_script(argv, run_dir, evalscope_bin, status_name="run.status"):
+def render_script(argv, run_dir, evalscope_bin, status_name="run.status", env=None):
     """Turn an argv list (with placeholders) into a bash script body.
 
     Elements that intentionally contain a shell substitution (``$(cat .api_key)``)
     are emitted verbatim; everything else is POSIX single-quoted so JSON args
-    survive unchanged.
+    survive unchanged. ``env`` is an optional mapping exported before the command
+    (e.g. ``JUDGE_CONCURRENCY`` for the evalscope judge-concurrency patch).
     """
     argv = [evalscope_bin if a == "{EVALSCOPE}" else a for a in argv]
-    quoted = [a if "$(" in a else shq(a) for a in argv]
-    lines = [
-        "#!/bin/bash",
-        "set -o pipefail",
+    # The api key travels as a PLACEHOLDER: every other element is single-quoted
+    # (closing the "$("-injection surface), and the real key is substituted only
+    # at exec time — so the echoed command line and the log stream never contain it.
+    quoted = ["__API_KEY__" if a == "$(cat .api_key)" else shq(a) for a in argv]
+    lines = ["#!/bin/bash", "set -o pipefail"]
+    for _k, _v in (env or {}).items():
+        lines.append("export %s=%s" % (_k, shq(str(_v))))
+    lines += [
         "cd %s || exit 90" % shq(run_dir),
         "ulimit -n 65535 2>/dev/null || true",
         "echo \"[llmtest] start $(date '+%F %T') host=$(hostname)\"",
+        "KEY=$(cat .api_key 2>/dev/null)",
         "CMD=(" + " ".join(quoted) + ")",
-        "printf '[llmtest] exec:'; printf ' %s' \"${CMD[@]}\" | sed 's/\\$(cat .api_key)/******/g'; echo",
-        '"${CMD[@]}"',
+        "printf '[llmtest] exec:'; printf ' %s' \"${CMD[@]}\"; echo",
+        "\"${CMD[@]/__API_KEY__/$KEY}\"",
         "RC=$?",
         "echo \"[llmtest] finished $(date '+%F %T') rc=$RC\"",
         "echo \"EXITCODE=$RC\" > %s" % shq(status_name),
@@ -571,30 +602,41 @@ def parse_perf(summary, percentile, cards=1, sla=None, d_cards=None, deploy_mode
     m_ttft = _metric(sla.get("ttft_metric"), "p90")
     m_tpot = _metric(sla.get("tpot_metric"), "p90")
     reasons = []
+    fallbacks = []
     if t_ttft > 0:
-        v = _sla_value(m, "ttft", m_ttft)
+        v, fb = _sla_value(m, "ttft", m_ttft)
+        if fb:
+            fallbacks.append("TTFT")
         if v is not None and v > t_ttft:
-            reasons.append("%s TTFT %.0fms > %.0fms" % (SLA_METRIC_LABEL[m_ttft], v, t_ttft))
+            reasons.append("%s TTFT %.0fms > %.0fms%s" % (SLA_METRIC_LABEL[m_ttft], v, t_ttft, "（回退avg）" if fb else ""))
     if t_tpot > 0:
-        v = _sla_value(m, "tpot", m_tpot)
+        v, fb = _sla_value(m, "tpot", m_tpot)
+        if fb:
+            fallbacks.append("TPOT")
         if v is not None and v > t_tpot:
-            reasons.append("%s TPOT %.1fms > %.1fms" % (SLA_METRIC_LABEL[m_tpot], v, t_tpot))
+            reasons.append("%s TPOT %.1fms > %.1fms%s" % (SLA_METRIC_LABEL[m_tpot], v, t_tpot, "（回退avg）" if fb else ""))
     if rate < 99.99:
         reasons.append("成功率 %.1f%% < 100%%" % rate)
     if enabled or total:
         m["sla"] = {"enabled": bool(enabled),
                     "ttft_ms": t_ttft, "ttft_metric": m_ttft,
                     "tpot_ms": t_tpot, "tpot_metric": m_tpot,
+                    "fallback": fallbacks,
                     "pass": len(reasons) == 0, "reasons": reasons}
     return clean_nan(m)
 
 
 def _sla_value(m, kind, metric):
-    """Pick the value used for SLA judgement: avg, p50, p90, p95 or p99."""
+    """Pick the value used for SLA judgement: avg, p50, p90, p95 or p99.
+
+    Returns (value, fell_back_to_avg): a missing percentile silently falls back
+    to avg, and the caller must be able to say so in the verdict text."""
     if metric == "avg":
-        return m.get("%s_avg_ms" % kind)
+        return m.get("%s_avg_ms" % kind), False
     v = m.get("%s_%s_ms" % (kind, metric))
-    return v if v is not None else m.get("%s_avg_ms" % kind)
+    if v is not None:
+        return v, False
+    return m.get("%s_avg_ms" % kind), True
 
 
 def parse_accuracy(report_files, log_tail=""):
@@ -672,11 +714,14 @@ def aggregate_rounds(round_metrics):
         xs = e["scores"]
         mean = sum(xs) / len(xs)
         std = (sum((x - mean) ** 2 for x in xs) / (len(xs) - 1)) ** 0.5 if len(xs) > 1 else 0.0
-        results.append({"dataset": ds, "score": round(mean, 4), "unit": e.get("unit") or "",
-                         "num": e.get("num"),
-                         "num_correct": (round(sum(e["num_correct"]) / len(e["num_correct"])) if e.get("num_correct") else None),
-                         "rounds": len(xs), "scores": [round(x, 4) for x in xs],
-                         "std": round(std, 4), "min": round(min(xs), 4), "max": round(max(xs), 4)})
+        entry = {"dataset": ds, "score": round(mean, 4), "unit": e.get("unit") or "",
+                 "num": e.get("num"),
+                 "num_correct": (round(sum(e["num_correct"]) / len(e["num_correct"])) if e.get("num_correct") else None),
+                 "rounds": len(xs), "scores": [round(x, 4) for x in xs],
+                 "std": round(std, 4), "min": round(min(xs), 4), "max": round(max(xs), 4)}
+        if len(xs) < len(round_metrics):
+            entry["incomplete_rounds"] = True
+        results.append(entry)
     vals = [r["score"] for r in results]
     return {"kind": "accuracy", "results": results,
             "avg_score": round(sum(vals) / len(vals), 4) if vals else None,

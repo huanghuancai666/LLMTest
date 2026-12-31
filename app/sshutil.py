@@ -24,6 +24,10 @@ class Session:
     def _channel(self, timeout=60):
         with self._lock:
             chan = self._c.get_transport().open_session()
+        # merge stderr into stdout: run() never drains recv_stderr, so without
+        # this the remote command's diagnostics are lost (and pile up in the
+        # channel buffer on long-running commands)
+        chan.set_combine_stderr(True)
         if timeout:
             chan.settimeout(timeout)
         return chan

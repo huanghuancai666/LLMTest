@@ -872,20 +872,24 @@ async function renderRunDetail(c, rid) {
     if (spans.length >= 2) spans[spans.length - 1].textContent = "结束 " + (d.finished_at || "—");
   }
 
-  // console + case list
+  // console + case list. Logs are bucketed per case: the runner emits a
+  // "===== [i/N] 用例《name》 … =====" separator before each case; everything after it
+  // belongs to that case until the next separator. Lines before the first separator are "overview".
   const consoleBody = h("div", { class: "body", id: "consoleBody" });
   const filter = h("input", { class: "filter", placeholder: "过滤 / 高亮关键字…" });
   const autoBtn = h("button", { class: "btn sm", onclick: () => { consoleState.autoscroll = !consoleState.autoscroll; autoBtn.classList.toggle("primary", consoleState.autoscroll); } }, "自动滚动");
   autoBtn.classList.add("primary");
+  const caseTabs = h("div", { class: "case-tabs" });
   const wrap = h("div", { class: "console" },
     h("div", { class: "bar" }, h("span", { class: "dots" }, h("i"), h("i"), h("i")), icon("terminal"),
       h("span", { id: "consoleTitle" }, "实时日志"), h("span", { class: "spacer", style: { flex: "1" } }),
       filter, autoBtn,
       h("button", { class: "btn sm", onclick: () => { consoleBody.innerHTML = ""; } }, "清屏")),
+    caseTabs,
     consoleBody);
 
   const caseList = h("div", { id: "caseList" });
-  const rightCol = h("div", {}, h("div", { class: "card" }, h("h2", {}, icon("list"), "用例进度"), caseList));
+  const rightCol = h("div", {}, h("div", { class: "card" }, h("h2", {}, icon("list"), "用例进度", h("span", { class: "sub" }, "点击用例查看其日志")), caseList));
 
   c.append(h("div", { class: "grid two", style: { alignItems: "start" } }, wrap, rightCol));
 
@@ -905,37 +909,116 @@ async function renderRunDetail(c, rid) {
   let progressEl = null;
   const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
   const isProgress = t => /%\|[^|]*\|\s*\d+\/\d+/.test(t) && /(it\/s|s\/it|it\]|s\/[a-z]+\])/.test(t);
-  function addLine(raw) {
-    const t = String(raw).replace(ANSI, "");
-    if (isProgress(t)) {
-      // evalscope tqdm lines rewrite themselves with \r -> render in place with a CSS bar
+  const SEP = /^=+ \[(\d+)\/(\d+)\] 用例/;
+  const allLines = [];            // {t, bucket, progress}
+  let curBucket = 0;              // 0 = overview, n = case n (1-based)
+  let selected = "all";           // "all" | case index
+  const caseName = i => { const k = (run.cases || []).find(x => x.idx === i - 1); return k ? (k.name || k.case_name) : ("用例 " + i); };
+  const cname = k => k.name || k.case_name || "";
+
+  const MAX_RENDER = 1500;        // per bucket: only the tail is rendered, older lines are counted
+  const pending = [];             // live lines waiting for the next animation frame
+  let flushScheduled = false;
+
+  function renderLine(e, frag) {
+    if (selected !== "all" && e.bucket !== selected) return;
+    const t = e.t;
+    const append = d => (frag || consoleBody).append(d);
+    if (e.progress) {
       const pm = t.match(/(\d+)%\|/);
       const text = t.replace(/[█▏▎▍▌▋▊▉|]+/g, " ").replace(/\s{2,}/g, " ").trim();
       if (!progressEl || !progressEl.isConnected) {
-        progressEl = h("div", { class: "t-dim", style: { display: "flex", alignItems: "center", gap: "8px" } });
-        consoleBody.append(progressEl);
+        // inside a batch (fragment) nothing is connected yet: reuse the last progress row in the fragment
+        progressEl = (frag && frag.lastChild && frag.lastChild.classList && frag.lastChild.classList.contains("t-dim") && frag.lastChild.querySelector(".pbar")) ? frag.lastChild : h("div", { class: "t-dim", style: { display: "flex", alignItems: "center", gap: "8px" } });
+        if (!progressEl.parentNode) append(progressEl);
       }
       progressEl.innerHTML = "";
       progressEl.append(h("span", { class: "pbar" }, h("i", { style: { width: (pm ? pm[1] : 0) + "%" } })), text.slice(0, 120));
-      if (consoleState.autoscroll) consoleBody.scrollTop = consoleBody.scrollHeight;
       return;
     }
     progressEl = null;
-    const cls = lineClass(t);
-    const d = h("div", { class: cls }, t);
-    consoleBody.append(d);
-    consoleState.lines++;
-    if (consoleState.autoscroll) consoleBody.scrollTop = consoleBody.scrollHeight;
+    const d = h("div", { class: lineClass(t) }, t);
+    append(d);
     if (consoleState.filter && !t.toLowerCase().includes(consoleState.filter.toLowerCase())) d.style.display = "none";
   }
+  function scrollEnd() {
+    if (!consoleState.autoscroll) return;
+    consoleBody.scrollTop = consoleBody.scrollHeight;
+  }
+  let omitted = 0, noticeEl = null;
+  function trimHead() {
+    const over = consoleBody.children.length - MAX_RENDER - (noticeEl && noticeEl.isConnected ? 1 : 0);
+    if (over <= 0) return;
+    let removed = 0;
+    Array.from(consoleBody.children).forEach(ch => { if (removed < over && ch !== noticeEl) { ch.remove(); removed++; } });
+    omitted += removed;
+    if (!noticeEl || !noticeEl.isConnected) { noticeEl = h("div", { class: "t-dim" }); consoleBody.prepend(noticeEl); }
+    noticeEl.textContent = `… 已省略前 ${omitted} 行，完整内容请下载日志 …`;
+  }
+  function flush() {
+    if (!flushScheduled && !pending.length) return;
+    flushScheduled = false;
+    if (!pending.length) return;
+    const frag = document.createDocumentFragment();
+    pending.splice(0).forEach(e => renderLine(e, frag));
+    consoleBody.append(frag);
+    trimHead();
+    scrollEnd();
+  }
+  function pushLine(raw) {
+    const t = String(raw).replace(ANSI, "");
+    const m = t.match(SEP);
+    if (m && +m[1] !== curBucket) { curBucket = +m[1]; renderTabs(); }
+    const e = { t, bucket: curBucket, progress: isProgress(t) };
+    allLines.push(e);
+    consoleState.lines++;
+    if (selected !== "all" && e.bucket !== selected) return;
+    pending.push(e);
+    if (!flushScheduled) {
+      flushScheduled = true;
+      // rAF gives frame-aligned batching; the timer is a fallback for background tabs where rAF is paused
+      requestAnimationFrame(flush);
+      setTimeout(flush, 80);
+    }
+  }
+  function renderAll() {
+    consoleBody.innerHTML = ""; progressEl = null; omitted = 0; noticeEl = null;
+    const list = selected === "all" ? allLines : allLines.filter(e => e.bucket === selected);
+    const frag = document.createDocumentFragment();
+    const skip = Math.max(0, list.length - MAX_RENDER);
+    omitted = skip;
+    if (skip) { noticeEl = h("div", { class: "t-dim" }, `… 已省略前 ${skip} 行（共 ${list.length} 行），完整内容请下载日志 …`); frag.append(noticeEl); }
+    list.slice(skip).forEach(e => renderLine(e, frag));
+    consoleBody.append(frag);
+    scrollEnd();
+  }
+  function selectBucket(b) {
+    if (b === selected) { wrap.scrollIntoView({ block: "nearest" }); return; }
+    selected = b;
+    renderTabs(); renderCases((lastRun && lastRun.cases) || run.cases); renderAll();
+    const title = $("#consoleTitle");
+    title.textContent = b === "all" ? "实时日志" : `用例 ${b} · ${caseName(b)}`;
+    const r = wrap.getBoundingClientRect();
+    if (r.top < 0 || r.top > window.innerHeight * 0.6) wrap.scrollIntoView({ block: "start" });
+  }
+  function renderTabs() {
+    caseTabs.innerHTML = "";
+    const mk = (label, b, tip) => {
+      const btn = h("button", { class: "case-tab" + (selected === b ? " on" : ""), title: tip || "", onclick: () => selectBucket(b) }, label);
+      caseTabs.append(btn);
+    };
+    mk("全部", "all", "所有用例的完整日志");
+    (run.cases || []).forEach(k => { const n = cname(k); mk(`${k.idx + 1} ${n.length > 16 ? n.slice(0, 15) + "…" : n}`, k.idx + 1, n); });
+  }
+  let lastRun = run;
   function renderCases(cases) {
     caseList.innerHTML = "";
     cases.forEach(k => {
-      let extra = "";
-      caseList.append(h("div", { class: "case-item " + k.status },
+      caseList.append(h("div", { class: "case-item " + k.status + (selected === k.idx + 1 ? " sel" : ""), style: { cursor: "pointer" }, onclick: () => selectBucket(k.idx + 1) },
         h("div", { class: "idx" }, k.status === "success" ? "✓" : k.status === "failed" ? "✕" : k.status === "running" ? "▶" : k.idx + 1),
-        h("div", { class: "meta" }, h("b", {}, k.name),
-          h("div", { class: "m" }, `${k.status}${k.duration_s ? " · " + dur(k.duration_s) : ""}${k.error ? " · " + k.error.slice(0, 80) : ""}`))));
+        h("div", { class: "meta" }, h("b", {}, cname(k)),
+          h("div", { class: "m" }, `${k.status}${k.duration_s ? " · " + dur(k.duration_s) : ""}${k.error ? " · " + k.error.slice(0, 80) : ""}`)),
+        h("span", { class: "small muted" }, "看日志 ›")));
     });
   }
   function renderResults(run) {
@@ -949,6 +1032,7 @@ async function renderRunDetail(c, rid) {
     if (acc.length) resultsBox.append(accResultsCard(acc));
   }
 
+  renderTabs();
   renderCases(run.cases);
   renderResults(run);
 
@@ -957,16 +1041,23 @@ async function renderRunDetail(c, rid) {
   let es = new EventSource(`/api/runs/${rid}/events?frm=${startCursor}`);
   activeSSE = es;
   let cursor = 0;
-  es.addEventListener("log", e => { const d = JSON.parse(e.data); if (d.i >= cursor) { addLine(d.t); cursor = d.i + 1; } });
+  es.addEventListener("log", e => {
+    const d = JSON.parse(e.data);
+    if (Array.isArray(d.lines)) { d.lines.forEach(t => pushLine(t)); if (d.i != null) cursor = d.i + d.lines.length; }
+    else if (d.i >= cursor) { pushLine(d.t); cursor = d.i + 1; }
+  });
+  let lastStatus = null;
   es.addEventListener("status", e => {
     const d = JSON.parse(e.data);
     cursor = d.cursor || cursor;
-    if (d.line_total) $("#consoleTitle").textContent = `实时日志 · ${d.line_total} 行`;
+    if (d.cases) lastRun = Object.assign({}, lastRun, { cases: d.cases });
+    if (d.line_total && selected === "all") $("#consoleTitle").textContent = `实时日志 · ${d.line_total} 行`;
     $("#runProg").style.width = (d.total ? Math.round(d.done / d.total * 100) : 0) + "%";
     $("#runProg").className = d.status === "failed" ? "bad" : d.status === "success" ? "ok" : "";
     $("#runProgText").textContent = `${d.done}/${d.total} 用例 · 通过 ${d.passed}`;
     renderCases(d.cases);
-    api("/api/runs/" + rid).then(refreshHeader).catch(() => {});
+    // header refresh only when the run status actually changes (avoids re-fetching the whole run every poll)
+    if (d.status !== lastStatus) { lastStatus = d.status; api("/api/runs/" + rid).then(refreshHeader).catch(() => {}); }
   });
   es.addEventListener("result", e => { const run2 = JSON.parse(e.data); renderResults(run2); });
   es.addEventListener("end", () => { es.close(); if (activeSSE === es) activeSSE = null; });
@@ -1108,6 +1199,11 @@ function accResultsCard(acc) {
       rows.push(h("tr", {}, h("td", {}, k.case_name), h("td", {}, r.dataset),
         h("td", { class: "num" }, sc), h("td", { class: "num" }, numTxt)));
     });
+    const notes = [].concat(
+      (k.status === "failed" || k.status === "cancelled") ? [`用例未完成(${k.status})`] : [],
+      k.metrics.partial ? ["部分轮次未完成"] : [],
+      k.metrics.warnings || []);
+    if (notes.length) rows.push(h("tr", {}, h("td", { colspan: "4", class: "muted small" }, "⚠ " + notes.join("；"))));
   });
   const multi = acc.some(k => (k.metrics.rounds || 1) > 1);
   return h("div", { class: "card" }, h("h2", {}, icon("target"), "精度结果",

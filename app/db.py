@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS runs(
   passed_cases INTEGER DEFAULT 0,
   started_at TEXT,
   finished_at TEXT,
-  log_file TEXT
+  log_file TEXT,
+  error TEXT
 );
 CREATE TABLE IF NOT EXISTS run_cases(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -122,7 +123,16 @@ def init():
         for col, ddl in (("deploy_mode", "TEXT DEFAULT 'pd'"), ("p_cards", "INTEGER DEFAULT 0"), ("d_cards", "INTEGER DEFAULT 0")):
             if col not in have:
                 c.execute("ALTER TABLE services ADD COLUMN %s %s" % (col, ddl))
+        have_runs = {r["name"] for r in c.execute("PRAGMA table_info(runs)")}
+        if "error" not in have_runs:
+            c.execute("ALTER TABLE runs ADD COLUMN error TEXT")
         c.commit()
+    # The DB stores api_key / machine passwords in plain text; restrict it to the
+    # owner where the platform allows (no-op-ish on Windows, effective on Linux).
+    try:
+        os.chmod(DB_PATH, 0o600)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def q(sql, args=()):
@@ -263,8 +273,10 @@ def get_run(rid):
     return run
 
 
-def list_runs(limit=100):
+def list_runs(limit=100, with_metrics=False):
+    """Run list for tables/dashboard: case rows are trimmed (no metrics blob) unless asked."""
     runs = q("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
+    cols = "*" if with_metrics else "id, run_id, case_id, case_name, case_type, idx, status, duration_s, error"
     for r in runs:
-        r["cases"] = q("SELECT * FROM run_cases WHERE run_id=? ORDER BY idx", (r["id"],))
+        r["cases"] = q(f"SELECT {cols} FROM run_cases WHERE run_id=? ORDER BY idx", (r["id"],))
     return runs
